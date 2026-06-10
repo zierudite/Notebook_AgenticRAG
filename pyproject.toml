@@ -4,7 +4,11 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "loguru>=0.7.3",
+    "langchain-core>=1.4.3",
+    "magic-pdf[full]>=0.6.1",
+]
 
 [build-system]
 requires = ["hatchling"]
