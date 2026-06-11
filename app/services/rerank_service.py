@@ -9,6 +9,7 @@ from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from app.core.config import settings
 from pydantic import BaseModel
+from FlagEmbedding import FlagReranker
 
 logger = logging.getLogger(__name__)
 

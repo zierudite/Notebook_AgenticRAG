@@ -20,9 +20,7 @@ from pymilvus import (
     WeightedRanker,
     utility
 )
-
-# 假设您有这样一个 embedding service，能同时返回 dense 和 sparse 向量 (如 BGE-M3)
-# from app.services.embedding_service import embedding_service
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -226,4 +224,10 @@ class MilvusService:
 # ==========================================
 # 全局单例实例
 # ==========================================
-vector_db_service = MilvusService(host="localhost", port="19530")
+
+vector_db_service = MilvusService(
+    host=settings.MILVUS_HOST,
+    port=settings.MILVUS_PORT,
+    collection_name=settings.MILVUS_COLLECTION_NAME,
+    dense_dim=settings.MILVUS_DENSE_DIM,
+)

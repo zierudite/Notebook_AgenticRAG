@@ -104,7 +104,6 @@ class EmbeddingService:
             raise ValueError("Query text cannot be empty.")
 
         with torch.no_grad():
-            # 注意：BGE-M3 的 query 和 doc 编码使用相同方法，但可添加 "Represent this sentence for searching relevant passages: " 前缀（可选）
             result = self.model.encode(
                 [text],
                 batch_size=1,
@@ -119,12 +118,37 @@ class EmbeddingService:
 
         return dense_vec, sparse_vec
 
+    def embed_for_colbert_rerank(self, texts: List[str]) -> List[List[List[float]]]:
+        """
+        编码文本的 ColBERT 多向量（用于精细化重排序）。
+        返回: List[List[List[float]]]，每个文本对应一组 token 级向量
+        """
+        if not texts:
+            return []
+
+        with torch.no_grad():
+            result = self.model.encode(
+                texts,
+                batch_size=self.batch_size,
+                max_length=8192,
+                return_dense=False,
+                return_sparse=False,
+                return_colbert_vecs=True
+            )
+
+        colbert_vecs_list = []
+        for vecs in result['colbert_vecs']:
+            colbert_vecs_list.append(vecs.tolist())
+
+        return colbert_vecs_list
+
 
 # ==========================================
 # 全局单例实例 (供 Agent/Service 层调用)
 # ==========================================
 embedding_service = EmbeddingService(
-    model_name=settings.EMBEDDING_MODEL_NAME if hasattr(settings, "EMBEDDING_MODEL_NAME") else "BAAI/bge-m3",
-    use_fp16=True,
-    batch_size=32
+    model_name=settings.EMBEDDING_MODEL_NAME,
+    device=settings.EMBEDDING_DEVICE or None,
+    use_fp16=settings.EMBEDDING_USE_FP16,
+    batch_size=settings.EMBEDDING_BATCH_SIZE,
 )

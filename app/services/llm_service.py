@@ -8,6 +8,7 @@ llm_service.py
 4. Token 计数与成本统计
 """
 
+import os
 import logging
 import time
 from typing import Optional, AsyncGenerator, Type, Any, Dict, List
@@ -20,6 +21,22 @@ from langchain_core.output_parsers import PydanticOutputParser
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def _setup_langsmith():
+    """初始化 LangSmith 环境变量（必须在 LangChain 模型实例化之前调用）"""
+    if settings.LANGCHAIN_TRACING_V2 and settings.LANGCHAIN_API_KEY:
+        os.environ["LANGCHAIN_TRACING_V2"] = "true"
+        os.environ["LANGCHAIN_API_KEY"] = settings.LANGCHAIN_API_KEY
+        os.environ["LANGCHAIN_PROJECT"] = settings.LANGCHAIN_PROJECT
+        os.environ["LANGCHAIN_ENDPOINT"] = settings.LANGCHAIN_ENDPOINT
+        logger.info(f"✅ LangSmith tracing enabled → project: {settings.LANGCHAIN_PROJECT}")
+    else:
+        os.environ["LANGCHAIN_TRACING_V2"] = "false"
+        logger.info("ℹ️ LangSmith tracing disabled")
+
+
+_setup_langsmith()
 
 
 class TokenUsage(BaseModel):

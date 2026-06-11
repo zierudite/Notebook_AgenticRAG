@@ -256,7 +256,9 @@ class ParserService:
 # ==========================================
 # 全局单例实例
 # ==========================================
+from app.core.config import settings as _settings
+
 parser_service = ParserService(
-    temp_dir="/tmp/mineru",
-    storage_dir="/app/storage/documents"
+    temp_dir=_settings.TEMP_DIR,
+    storage_dir=_settings.STORAGE_DIR,
 )

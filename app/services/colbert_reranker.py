@@ -8,7 +8,7 @@ import torch
 import numpy as np
 from typing import List, Tuple, Dict
 from langchain_core.documents import Document
-from app.core.config import Settings
+from app.core.config import settings
 from app.services.embedding_service import embedding_service
 
 logger = logging.getLogger(__name__)

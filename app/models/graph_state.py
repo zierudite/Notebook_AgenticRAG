@@ -5,7 +5,6 @@ LangGraph 的全局 State 定义。
 
 from typing import List, Dict, Any, Optional, TypedDict, Annotated
 from typing_extensions import NotRequired
-import operator
 
 # 导入已有的模型
 from app.models.document_models import (

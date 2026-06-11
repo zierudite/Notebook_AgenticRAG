@@ -4,14 +4,17 @@ documents.py
 支持上传、解析、查询、删除文档。
 """
 
+import json
 import logging
 import uuid
 from pathlib import Path
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, UploadFile, HTTPException, Query
 from fastapi.responses import FileResponse
+from sqlalchemy import select, func, update, delete
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas.documents import (
     DocumentUploadRequest,
@@ -25,20 +28,28 @@ from app.api.schemas.documents import (
 )
 from app.api.schemas.common import APIResponse, PaginatedResponse, ErrorResponse
 from app.core.logger import get_logger
-from app.services.parser_service import parser_service
-from app.services.chunking_service import chunking_service
-from app.services.embedding_service import embedding_service
-from app.services.vector_db_service import vector_db_service
+from app.core.config import settings
+from app.db import get_db, Document
+from app.tasks import document_processing
+import redis.asyncio as aioredis
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/documents", tags=["Documents"])
 
-# 配置
-UPLOAD_DIR = Path("/app/uploads")
+UPLOAD_DIR = Path(settings.UPLOAD_DIR)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB
+MAX_FILE_SIZE = settings.MAX_FILE_SIZE_MB * 1024 * 1024
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".pptx", ".txt", ".md"}
+
+_redis: Optional[aioredis.Redis] = None
+
+
+async def get_redis() -> aioredis.Redis:
+    global _redis
+    if _redis is None:
+        _redis = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+    return _redis
 
 
 @router.post(
@@ -48,50 +59,55 @@ ALLOWED_EXTENSIONS = {".pdf", ".docx", ".pptx", ".txt", ".md"}
     description="上传文档文件并开始异步处理"
 )
 async def upload_document(
-        file: UploadFile = File(..., description="文档文件"),
-        request: DocumentUploadRequest = Depends(),
+    file: UploadFile = File(..., description="文档文件"),
+    request: DocumentUploadRequest = Depends(),
+    db: AsyncSession = Depends(get_db),
 ):
-    """
-    上传文档接口。
-
-    流程：
-    1. 验证文件类型和大小
-    2. 保存文件到临时目录
-    3. 启动异步处理任务
-    4. 返回文档 ID 和初始状态
-    """
     request_id = str(uuid.uuid4())
 
-    # 1. 验证文件
     try:
         _validate_file(file)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    # 2. 生成文档 ID 和保存路径
     document_id = str(uuid.uuid4())
     file_extension = Path(file.filename).suffix.lower()
     saved_filename = f"{document_id}{file_extension}"
     saved_path = UPLOAD_DIR / saved_filename
 
     try:
-        # 3. 保存文件
         with open(saved_path, "wb") as buffer:
             content = await file.read()
             buffer.write(content)
 
-        logger.info(f"[{request_id}] File saved: {saved_path}")
+        file_size = saved_path.stat().st_size
+        logger.info(f"[{request_id}] File saved: {saved_path} ({file_size} bytes)")
 
-        # 4. 创建文档记录（TODO: 保存到数据库）
-        # document_record = await create_document_record(...)
+        doc = Document(
+            id=document_id,
+            filename=file.filename,
+            title=request.title,
+            description=request.description,
+            file_path=str(saved_path),
+            file_size=file_size,
+            file_type=file.content_type or "",
+            status="processing",
+            processing_status="uploaded",
+            tags=request.tags,
+            extra_metadata=request.metadata or {},
+        )
+        db.add(doc)
+        await db.flush()
 
-        # 5. 启动异步处理任务
-        # 实际项目中应该使用 Celery 或 BackgroundTasks
-        # from app.tasks.document_processing import process_document_task
-        # process_document_task.delay(document_id, str(saved_path), request)
+        config_json = json.dumps({
+            "parse_images": request.parse_images,
+            "chunk_size": request.chunk_size,
+            "child_chunk_size": request.child_chunk_size,
+            "enable_hybrid_search": request.enable_hybrid_search,
+        })
+        document_processing.delay(document_id, str(saved_path), config_json)
 
-        # 为了演示，这里模拟启动处理
-        # await _start_document_processing(document_id, saved_path, request)
+        logger.info(f"[{request_id}] Celery task dispatched: {document_id}")
 
         return APIResponse(
             data=DocumentUploadResponse(
@@ -99,24 +115,22 @@ async def upload_document(
                 filename=file.filename,
                 status=DocumentStatus.PROCESSING,
                 message="Document uploaded successfully, processing started",
-                processing_status=ProcessingStatus.UPLOADED
+                processing_status=ProcessingStatus.UPLOADED,
             ),
-            request_id=request_id
+            request_id=request_id,
         )
 
     except Exception as e:
         logger.error(f"[{request_id}] Upload error: {e}", exc_info=True)
-        # 清理上传的文件
         if saved_path.exists():
             saved_path.unlink()
-
         raise HTTPException(
             status_code=500,
             detail=ErrorResponse(
                 error="UploadError",
                 message=f"Failed to upload document: {str(e)}",
-                request_id=request_id
-            ).model_dump()
+                request_id=request_id,
+            ).model_dump(),
         )
 
 
@@ -124,39 +138,40 @@ async def upload_document(
     "",
     response_model=APIResponse[PaginatedResponse[DocumentInfo]],
     summary="获取文档列表",
-    description="分页获取文档列表，支持筛选和排序"
 )
 async def list_documents(
-        page: int = Query(default=1, ge=1, description="页码"),
-        page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
-        status: Optional[DocumentStatus] = Query(default=None, description="文档状态筛选"),
-        search: Optional[str] = Query(default=None, description="搜索关键词"),
-        sort_by: str = Query(default="created_at", description="排序字段"),
-        sort_order: str = Query(default="desc", description="排序方向（asc/desc）")
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    status: Optional[DocumentStatus] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    sort_by: str = Query(default="created_at"),
+    sort_order: str = Query(default="desc"),
+    db: AsyncSession = Depends(get_db),
 ):
-    """获取文档列表"""
     request_id = str(uuid.uuid4())
-    logger.info(f"[{request_id}] Listing documents: page={page}, page_size={page_size}")
 
-    # TODO: 从数据库查询文档列表
-    # documents = await query_documents(
-    #     page=page,
-    #     page_size=page_size,
-    #     status=status,
-    #     search=search,
-    #     sort_by=sort_by,
-    #     sort_order=sort_order
-    # )
+    query = select(Document).where(Document.status != "deleted")
 
-    # 模拟返回
+    if status:
+        query = query.where(Document.status == status.value)
+    if search:
+        query = query.where(Document.filename.ilike(f"%{search}%"))
+
+    count_q = select(func.count()).select_from(query.subquery())
+    total = (await db.execute(count_q)).scalar() or 0
+
+    order_col = getattr(Document, sort_by, Document.created_at)
+    order_expr = order_col.desc() if sort_order == "desc" else order_col.asc()
+    query = query.order_by(order_expr).offset((page - 1) * page_size).limit(page_size)
+
+    result = await db.execute(query)
+    docs = result.scalars().all()
+
+    items = [_doc_to_info(d) for d in docs]
+
     return APIResponse(
-        data=PaginatedResponse.create(
-            items=[],
-            total=0,
-            page=page,
-            page_size=page_size
-        ),
-        request_id=request_id
+        data=PaginatedResponse.create(items=items, total=total, page=page, page_size=page_size),
+        request_id=request_id,
     )
 
 
@@ -164,63 +179,49 @@ async def list_documents(
     "/{document_id}",
     response_model=APIResponse[DocumentInfo],
     summary="获取文档详情",
-    description="获取指定文档的详细信息和处理状态"
 )
-async def get_document(document_id: str):
-    """获取文档详情"""
+async def get_document(document_id: str, db: AsyncSession = Depends(get_db)):
     request_id = str(uuid.uuid4())
-    logger.info(f"[{request_id}] Getting document: {document_id}")
 
-    # TODO: 从数据库查询文档详情
-    # document = await get_document_by_id(document_id)
-    # if not document:
-    #     raise HTTPException(status_code=404, detail="Document not found")
+    result = await db.execute(select(Document).where(Document.id == document_id))
+    doc = result.scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
 
-    # 模拟返回
-    return APIResponse(
-        data=DocumentInfo(
-            document_id=document_id,
-            filename="example.pdf",
-            title="示例文档",
-            file_size=1024000,
-            file_type="application/pdf",
-            status=DocumentStatus.COMPLETED,
-            processing_status=ProcessingStatus.COMPLETED,
-            chunk_count=100,
-            parent_chunk_count=50,
-            child_chunk_count=50,
-            created_at=datetime.utcnow(),
-            updated_at=datetime.utcnow()
-        ),
-        request_id=request_id
-    )
+    return APIResponse(data=_doc_to_info(doc), request_id=request_id)
 
 
 @router.get(
     "/{document_id}/progress",
     response_model=APIResponse[DocumentProcessingProgress],
     summary="获取处理进度",
-    description="获取文档处理的实时进度"
 )
 async def get_processing_progress(document_id: str):
-    """获取处理进度"""
     request_id = str(uuid.uuid4())
-    logger.info(f"[{request_id}] Getting progress for document: {document_id}")
+    r = await get_redis()
+    progress_data = await r.hgetall(f"doc:progress:{document_id}")
 
-    # TODO: 从 Redis 或数据库获取进度
-    # progress = await get_document_progress(document_id)
+    if not progress_data:
+        return APIResponse(
+            data=DocumentProcessingProgress(
+                document_id=document_id,
+                status=ProcessingStatus.UPLOADED,
+                progress=0.0,
+                message="等待处理...",
+            ),
+            request_id=request_id,
+        )
 
-    # 模拟返回
     return APIResponse(
         data=DocumentProcessingProgress(
             document_id=document_id,
-            status=ProcessingStatus.COMPLETED,
-            progress=100.0,
-            message="处理完成",
-            chunks_processed=100,
-            total_chunks=100
+            status=ProcessingStatus(progress_data.get("status", "uploaded")),
+            progress=float(progress_data.get("progress", 0)),
+            message=progress_data.get("message", ""),
+            chunks_processed=int(progress_data.get("chunks_processed", 0)),
+            total_chunks=int(progress_data.get("total_chunks", 0)) or None,
         ),
-        request_id=request_id
+        request_id=request_id,
     )
 
 
@@ -228,117 +229,116 @@ async def get_processing_progress(document_id: str):
     "/{document_id}",
     response_model=APIResponse[DocumentDeleteResponse],
     summary="删除文档",
-    description="删除文档及其所有相关的向量数据"
 )
-async def delete_document(document_id: str):
-    """删除文档"""
+async def delete_document(document_id: str, db: AsyncSession = Depends(get_db)):
     request_id = str(uuid.uuid4())
-    logger.info(f"[{request_id}] Deleting document: {document_id}")
 
     try:
-        # 1. 从向量数据库删除相关 chunks
-        # chunks_deleted = await vector_db_service.delete_by_document_id(document_id)
-        chunks_deleted = 0  # 模拟
+        result = await db.execute(select(Document).where(Document.id == document_id))
+        doc = result.scalar_one_or_none()
+        if not doc:
+            raise HTTPException(status_code=404, detail="Document not found")
 
-        # 2. 删除文件
-        # file_path = await get_document_file_path(document_id)
-        # if file_path.exists():
-        #     file_path.unlink()
+        await db.execute(
+            update(Document).where(Document.id == document_id).values(
+                status="deleted", updated_at=datetime.now(timezone.utc)
+            )
+        )
 
-        # 3. 更新数据库状态
-        # await update_document_status(document_id, DocumentStatus.DELETED)
+        file_path = Path(doc.file_path)
+        if file_path.exists():
+            file_path.unlink()
 
         return APIResponse(
             data=DocumentDeleteResponse(
                 document_id=document_id,
                 success=True,
                 message="Document deleted successfully",
-                chunks_deleted=chunks_deleted
+                chunks_deleted=doc.chunk_count,
             ),
-            request_id=request_id
+            request_id=request_id,
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[{request_id}] Delete error: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to delete document: {str(e)}"
-        )
+        raise HTTPException(status_code=500, detail=f"Failed to delete document: {str(e)}")
 
 
 @router.post(
     "/{document_id}/reprocess",
     response_model=APIResponse[DocumentUploadResponse],
     summary="重新处理文档",
-    description="重新解析和索引文档（适用于配置变更或处理失败的情况）"
 )
-async def reprocess_document(document_id: str):
-    """重新处理文档"""
+async def reprocess_document(document_id: str, db: AsyncSession = Depends(get_db)):
     request_id = str(uuid.uuid4())
-    logger.info(f"[{request_id}] Reprocessing document: {document_id}")
 
-    # TODO: 启动重新处理任务
-    # await _start_document_reprocessing(document_id)
+    result = await db.execute(select(Document).where(Document.id == document_id))
+    doc = result.scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    await db.execute(
+        update(Document).where(Document.id == document_id).values(
+            status="processing", processing_status="parsing", updated_at=datetime.now(timezone.utc)
+        )
+    )
+
+    config_json = json.dumps({"parse_images": False, "chunk_size": 1000, "child_chunk_size": 300})
+    document_processing.delay(document_id, doc.file_path, config_json)
 
     return APIResponse(
         data=DocumentUploadResponse(
             document_id=document_id,
-            filename="example.pdf",
+            filename=doc.filename,
             status=DocumentStatus.PROCESSING,
             message="Reprocessing started",
-            processing_status=ProcessingStatus.PARSING
+            processing_status=ProcessingStatus.PARSING,
         ),
-        request_id=request_id
+        request_id=request_id,
     )
 
 
-@router.get(
-    "/{document_id}/download",
-    summary="下载文档",
-    description="下载原始文档文件"
-)
-async def download_document(document_id: str):
-    """下载文档"""
-    request_id = str(uuid.uuid4())
-    logger.info(f"[{request_id}] Downloading document: {document_id}")
+@router.get("/{document_id}/download", summary="下载文档")
+async def download_document(document_id: str, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(Document).where(Document.id == document_id))
+    doc = result.scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
 
-    # TODO: 获取文件路径并返回
-    # file_path = await get_document_file_path(document_id)
-    # if not file_path.exists():
-    #     raise HTTPException(status_code=404, detail="File not found")
+    file_path = Path(doc.file_path)
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="File not found on disk")
 
-    # return FileResponse(
-    #     path=file_path,
-    #     filename="example.pdf",
-    #     media_type="application/pdf"
-    # )
+    from fastapi.responses import FileResponse
+    return FileResponse(path=str(file_path), filename=doc.filename)
 
-    raise HTTPException(status_code=404, detail="Not implemented")
-
-
-# ==================== 辅助函数 ====================
 
 def _validate_file(file: UploadFile):
-    """验证文件"""
-    # 检查文件扩展名
     file_extension = Path(file.filename).suffix.lower()
     if file_extension not in ALLOWED_EXTENSIONS:
         raise ValueError(f"Unsupported file type: {file_extension}. Allowed: {ALLOWED_EXTENSIONS}")
 
-    # 检查文件大小（在读取后验证）
-    # if file.size and file.size > MAX_FILE_SIZE:
-    #     raise ValueError(f"File too large: {file.size / 1024 / 1024:.2f}MB. Max: {MAX_FILE_SIZE / 1024 / 1024}MB")
 
-
-async def _start_document_processing(
-        document_id: str,
-        file_path: Path,
-        config: DocumentUploadRequest
-):
-    """启动文档处理任务"""
-    # 实际项目中应该使用 Celery 或 BackgroundTasks
-    from app.tasks.document_processing import process_document
-
-    # 异步执行
-    import asyncio
-    asyncio.create_task(process_document(document_id, file_path, config))
+def _doc_to_info(doc: Document) -> DocumentInfo:
+    return DocumentInfo(
+        document_id=str(doc.id),
+        filename=doc.filename,
+        title=doc.title,
+        description=doc.description,
+        file_size=doc.file_size,
+        file_type=doc.file_type,
+        page_count=doc.page_count,
+        status=DocumentStatus(doc.status),
+        processing_status=ProcessingStatus(doc.processing_status) if doc.processing_status else None,
+        error_message=doc.error_message,
+        chunk_count=doc.chunk_count or None,
+        parent_chunk_count=doc.parent_chunk_count or None,
+        child_chunk_count=doc.child_chunk_count or None,
+        tags=doc.tags or [],
+        metadata=doc.extra_metadata or {},
+        created_at=doc.created_at,
+        updated_at=doc.updated_at,
+        processed_at=doc.processed_at,
+    )

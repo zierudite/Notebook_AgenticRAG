@@ -5,7 +5,11 @@
 import json
 import logging
 from typing import AsyncGenerator, Any, Dict
-from langchain_core.runnables.schema import StreamEvent
+
+try:
+    from langchain_core.runnables.schema import StreamEvent
+except ImportError:
+    StreamEvent = Dict[str, Any]
 
 logger = logging.getLogger(__name__)
 

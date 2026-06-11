@@ -1,11 +1,19 @@
 """
 提供文本清洗和文档去重的纯函数工具。
 """
-
+import logging
 import re
 import hashlib
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Literal
 from langchain_core.documents import Document
+
+try:
+    from datasketch import MinHash, MinHashLSH
+
+    MINHASH_AVAILABLE = True
+except ImportError:
+    MINHASH_AVAILABLE = False
+    logging.warning("datasketch not installed. MinHash deduplication will fallback to exact match.")
 
 
 def clean_text(text: str) -> str:
@@ -39,15 +47,23 @@ def clean_text(text: str) -> str:
     return '\n'.join(cleaned_lines).strip()
 
 
-def deduplicate_documents(docs: List[Document], threshold: float = 0.0) -> List[Document]:
+def deduplicate_documents(
+        docs: List[Document],
+        strategy: Literal["exact", "fuzzy", "hybrid"] = "hybrid",
+        jaccard_threshold: float = 0.85,
+        num_perm: int = 128
+) -> List[Document]:
     """
     对检索到的文档列表进行去重。
-    在 Multi-Query RAG 中，不同的 Query 极易召回相同的 Chunk。
-    此函数基于文档内容的 MD5 哈希进行去重，若内容相同，则保留元数据中 score 最高的那个。
 
     Args:
         docs: 待去重的 Document 列表
-        threshold: (预留) 未来可接入基于 Embedding 的语义去重阈值
+        strategy: 去重策略
+            - exact: 仅 MD5 精确去重 (最快，仅去除完全相同的 chunk)
+            - fuzzy: 仅 MinHash 模糊去重 (去除高度相似但表述微调的 chunk)
+            - hybrid: 混合策略 (先 MD5 后 MinHash，推荐)
+        jaccard_threshold: MinHash 的 Jaccard 相似度阈值 (0.0-1.0)，越高要求越严格
+        num_perm: MinHash 排列数，越大越准确但越慢 (默认 128)
 
     Returns:
         去重后的 Document 列表
@@ -55,32 +71,114 @@ def deduplicate_documents(docs: List[Document], threshold: float = 0.0) -> List[
     if not docs:
         return []
 
+    logging.debug(f"Starting deduplication for {len(docs)} documents using strategy: {strategy}")
+
+    # Step 1: 精确去重 (MD5)
+    if strategy in ["exact", "hybrid"]:
+        docs = _exact_deduplicate(docs)
+
+    # Step 2: 模糊去重 (MinHash)
+    if strategy in ["fuzzy", "hybrid"] and len(docs) > 1:
+        if not MINHASH_AVAILABLE:
+            logging.warning("datasketch is missing. Skipping fuzzy deduplication.")
+        else:
+            docs = _minhash_deduplicate(docs, jaccard_threshold, num_perm)
+
+    return _sort_by_score(docs)
+
+
+def _exact_deduplicate(docs: List[Document]) -> List[Document]:
+    """基于 MD5 的精确去重"""
     seen_hashes: Dict[str, Document] = {}
 
     for doc in docs:
-        # 清洗文本后计算哈希，确保格式微调不影响去重判断
+        # 清洗后计算哈希，确保格式微调不影响判断
         cleaned_content = clean_text(doc.page_content)
         content_hash = hashlib.md5(cleaned_content.encode('utf-8')).hexdigest()
 
         if content_hash in seen_hashes:
-            # 如果已存在，比较 metadata 中的 score (如果有)，保留分数更高的
             existing_doc = seen_hashes[content_hash]
             current_score = doc.metadata.get('score', 0.0)
             existing_score = existing_doc.metadata.get('score', 0.0)
 
             if current_score > existing_score:
-                # 更新为分数更高的文档，并恢复清洗后的文本
                 doc.page_content = cleaned_content
                 seen_hashes[content_hash] = doc
         else:
-            # 首次见到，记录并清洗文本
             doc.page_content = cleaned_content
             seen_hashes[content_hash] = doc
 
-    # 按照 score 降序排列 (假设 Reranker 或 VectorDB 已经打分)
-    # 如果没有 score，则默认为 0，保持原有相对顺序
+    return list(seen_hashes.values())
+
+
+def _minhash_deduplicate(
+        docs: List[Document],
+        threshold: float,
+        num_perm: int
+) -> List[Document]:
+    """
+    基于 MinHash 的模糊去重。
+    针对 RAG 召回量（通常 < 50）进行了优化，直接两两计算比 LSH 索引更快。
+    """
+    if len(docs) <= 1:
+        return docs
+
+    # 1. 为所有文档生成 MinHash 签名
+    minhashes = [_create_minhash(doc.page_content, num_perm) for doc in docs]
+
+    # 2. 标记需要保留的文档索引
+    keep_indices = set(range(len(docs)))
+
+    # 3. 两两比较 (对于小规模列表 O(N^2) 极快)
+    for i in range(len(docs)):
+        if i not in keep_indices:
+            continue
+
+        for j in range(i + 1, len(docs)):
+            if j not in keep_indices:
+                continue
+
+            # 计算 Jaccard 相似度
+            similarity = minhashes[i].jaccard(minhashes[j])
+
+            if similarity >= threshold:
+                # 高度相似，保留分数更高的
+                score_i = docs[i].metadata.get('score', 0.0)
+                score_j = docs[j].metadata.get('score', 0.0)
+
+                if score_i >= score_j:
+                    keep_indices.discard(j)
+                else:
+                    keep_indices.discard(i)
+                    break  # i 已被丢弃，跳出内层循环
+
+    return [docs[i] for i in sorted(keep_indices)]
+
+
+def _create_minhash(text: str, num_perm: int) -> MinHash:
+    """为文本创建 MinHash 签名 (使用字符级 3-gram)"""
+    mh = MinHash(num_perm=num_perm)
+
+    # 清理并转小写，提升跨大小写/标点的鲁棒性
+    text = re.sub(r'[^\w\s]', '', text.lower())
+
+    # 提取字符级 3-gram (shingles)
+    shingles = [text[i:i + 3] for i in range(len(text) - 2)]
+
+    # 如果文本太短，fallback 到单字符
+    if not shingles:
+        shingles = list(text)
+
+    for shingle in shingles:
+        mh.update(shingle.encode('utf8'))
+
+    return mh
+
+
+def _sort_by_score(docs: List[Document]) -> List[Document]:
+    """按 score 降序排列"""
     return sorted(
-        list(seen_hashes.values()),
+        docs,
         key=lambda x: x.metadata.get('score', 0.0),
         reverse=True
     )

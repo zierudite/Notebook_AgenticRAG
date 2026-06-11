@@ -89,12 +89,13 @@ class RetrievalPipeline:
         dense_vec, sparse_vec = embedding_service.embed_query(query)
 
         # 2. Milvus Hybrid Search
+        source_filter = filters.get("source") if filters else None
         child_hits = vector_db_service.hybrid_search_children(
             query=query,
             dense_query_vector=dense_vec,
             sparse_query_vector=sparse_vec,
             top_k=self.phase1_top_k,
-            filters=filters
+            source_filter=source_filter
         )
 
         # 3. 提取 Parent Chunks
@@ -188,8 +189,8 @@ class RetrievalPipeline:
 # 全局实例
 # 配置：Phase 1 召回 100 条，Phase 2 ColBERT 精排到 10 条
 retrieval_pipeline = RetrievalPipeline(
-    phase1_top_k=100,
-    phase2_top_k=10,
-    use_colbert=True,
-    use_reranker=False  # 二选一，优先使用 ColBERT
+    phase1_top_k=settings.PHASE1_TOP_K,
+    phase2_top_k=settings.PHASE2_TOP_K,
+    use_colbert=settings.USE_COLBERT,
+    use_reranker=settings.USE_RERANKER,
 )
