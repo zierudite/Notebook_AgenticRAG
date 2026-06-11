@@ -1,4 +1,4 @@
-# 在原有的 Settings 类中添加以下配置：
+from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     # ... (原有的配置) ...
@@ -18,3 +18,6 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL_NAME: str = "BAAI/bge-m3"
 
     # ... (其余配置) ...
+
+
+settings = Settings()

@@ -80,7 +80,7 @@ class ParserService:
 
         try:
             if ext == '.pdf':
-                markdown_content = self._parse_pdf_with_mineru(file_path,keep_images)
+                markdown_content = self._parse_pdf_with_mineru(file_path, keep_images)
             elif ext in ['.docx', '.pptx', '.xlsx', '.html', '.txt']:
                 markdown_content = self._parse_with_unstructured(file_path)
             else:
@@ -96,19 +96,19 @@ class ParserService:
             logger.error(f"Failed to parse {file_path}: {str(e)}", exc_info=True)
             raise RuntimeError(f"Document parsing failed for {path.name}: {str(e)}")
 
-    def _parse_pdf_with_mineru(self, file_path: str,keep_images: bool = False) -> str:
+    def _parse_pdf_with_mineru(self, file_path: str, keep_images: bool = False) -> str:
         """
         使用 MinerU (Magic-PDF) 解析 PDF 文件。
         """
         path = Path(file_path)
         # 为每次解析创建独立的临时子目录，防止并发冲突
-        task_id = f"mineru_{path.stem}_{int(time.time())}"   # 输出：mineru_论文_1718023825
+        task_id = f"mineru_{path.stem}_{int(time.time())}"  # 输出：mineru_论文_1718023825
         work_dir = Path(self.temp_dir) / task_id
         work_dir.mkdir(parents=True, exist_ok=True)
 
         try:
             # 1. 初始化 Reader 和 Writer
-            reader = FileBasedDataReader("")      # root
+            reader = FileBasedDataReader("")  # root
             writer = FileBasedDataWriter(str(work_dir))
 
             # 2. 读取 PDF 文件内容

@@ -226,4 +226,4 @@ class MilvusService:
 # ==========================================
 # 全局单例实例
 # ==========================================
-# vector_db_service = MilvusService(host="localhost", port="19530")
+vector_db_service = MilvusService(host="localhost", port="19530")
