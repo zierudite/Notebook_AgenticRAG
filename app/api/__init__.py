@@ -1,51 +1,15 @@
 """
-API Schemas 初始化。
-统一导出所有 API 请求/响应模型。
+API 层初始化。
 """
 
-from app.api.schemas.chat import (
-    ChatRequest,
-    ChatResponse,
-    ChatStreamChunk,
-    ChatMessage,
-    Citation,
-)
+from fastapi import APIRouter
+from app.api.routes import chat_router, documents_router
 
-from app.api.schemas.documents import (
-    DocumentUploadRequest,
-    DocumentUploadResponse,
-    DocumentInfo,
-    DocumentListResponse,
-    DocumentStatus,
-    ProcessingStatus,
-)
+# 创建主路由器
+api_router = APIRouter()
 
-from app.api.schemas.common import (
-    APIResponse,
-    PaginatedResponse,
-    ErrorResponse,
-    HealthCheckResponse,
-)
+# 注册路由
+api_router.include_router(chat_router, prefix="/api/v1")
+api_router.include_router(documents_router, prefix="/api/v1")
 
-__all__ = [
-    # Chat
-    "ChatRequest",
-    "ChatResponse",
-    "ChatStreamChunk",
-    "ChatMessage",
-    "Citation",
-
-    # Documents
-    "DocumentUploadRequest",
-    "DocumentUploadResponse",
-    "DocumentInfo",
-    "DocumentListResponse",
-    "DocumentStatus",
-    "ProcessingStatus",
-
-    # Common
-    "APIResponse",
-    "PaginatedResponse",
-    "ErrorResponse",
-    "HealthCheckResponse",
-]
+__all__ = ["api_router"]
